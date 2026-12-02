@@ -2,11 +2,11 @@
 
 Notable user-visible changes are recorded here.
 
-## Unreleased
+## 0.2.2 - 2026-12-02
 
 - Negative or fractional numeric headers such as `:max-rows` now report the invalid argument before executing the block.
 
-- Header completion for `clutch` blocks offers `:tramp-default-directory` for TRAMP forwarding.
+- Header completion for `clutch` blocks omits the obsolete `:tramp` argument and offers `:tramp-default-directory` for TRAMP forwarding.
 
 ## 0.2.1 - 2026-11-02
 
