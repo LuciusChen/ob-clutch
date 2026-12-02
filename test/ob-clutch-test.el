@@ -17,6 +17,39 @@
 
 (defvar clutch-connection-alist)
 
+(cl-defmacro ob-clutch-test--with-clutch
+    ((&key (live-p '#'ignore)
+           (prepare '(lambda (params _dir) params))
+           (open '(lambda (_params) 'fake-conn))
+           close
+           query
+           query-async
+           interrupt
+           expand)
+     &body body)
+  "Run BODY with a fresh connection cache and stubbed Clutch functions.
+LIVE-P, PREPARE, OPEN, CLOSE, QUERY, QUERY-ASYNC, INTERRUPT, and EXPAND
+override the corresponding Clutch or Org-Babel functions when non-nil."
+  (declare (indent 1))
+  (let (bindings)
+    (dolist (spec `((clutch-db-live-p . ,live-p)
+                    (clutch-prepare-connection-params . ,prepare)
+                    (clutch-open-connection . ,open)
+                    (clutch-close-connection . ,close)
+                    (clutch-db-query . ,query)
+                    (clutch-db-query-async . ,query-async)
+                    (clutch-db-interrupt-query . ,interrupt)
+                    (org-babel-expand-body:generic . ,expand)))
+      (when (cdr spec)
+        (push `((symbol-function ',(car spec)) ,(cdr spec)) bindings)))
+    `(let ((ob-clutch--connection-cache (make-hash-table :test 'equal)))
+       (cl-letf ,(nreverse bindings)
+         ,@body))))
+
+(defun ob-clutch-test--ok (rows)
+  "Return a `clutch-db-result' with one column `id' and ROWS."
+  (make-clutch-db-result :columns '((:name "id")) :rows rows))
+
 (ert-deftest ob-clutch-test-normalize-backend-aliases ()
   "Resolve inline aliases through the same backend rules as Clutch."
   (dolist (case '((mysql mysql) (mariadb mysql) (postgresql pg)
@@ -74,30 +107,30 @@
                   (list (cons "dev" (append overrides
                                             '(:backend pg :profile-entry "pg/dev")))))
                  (before (copy-tree clutch-connection-alist))
-                 (ob-clutch--connection-cache (make-hash-table :test 'equal))
                  (connected nil))
-      (cl-letf (((symbol-function 'auth-source-pass-entries)
-                 (lambda () '("pg/dev")))
-                ((symbol-function 'auth-source-pass-parse-entry)
-                 (lambda (entry)
-                   (should (equal entry "pg/dev"))
-                   '(("secret" . "profile-secret") ("user" . "reader")
-                     ("host" . "db.example") ("port" . "5432"))))
-                ((symbol-function 'clutch-open-connection)
-                 (lambda (params) (setq connected params) 'fake-conn))
-                ((symbol-function 'clutch-db-query)
-                 (lambda (conn sql)
-                   (should (eq conn 'fake-conn))
-                   (should (equal sql "select 17"))
-                   (make-clutch-db-result :columns '((:name "n")) :rows '((17))))))
-        (should (equal (org-babel-execute:clutch
-                        "select 17" '((:connection . "dev") (:max-rows . "nil")))
-                       '(("n") hline (17))))
-        (should (equal (plist-get connected :password) expected-password))
-        (should (equal (plist-get connected :pass-entry)
-                       (plist-get overrides :pass-entry)))
-        (should (equal (plist-get connected :user) "reader"))
-        (should (equal clutch-connection-alist before))))))
+      (ob-clutch-test--with-clutch
+          (:live-p nil
+           :prepare nil
+           :open (lambda (params) (setq connected params) 'fake-conn)
+           :query (lambda (conn sql)
+                    (should (eq conn 'fake-conn))
+                    (should (equal sql "select 17"))
+                    (make-clutch-db-result :columns '((:name "n")) :rows '((17)))))
+        (cl-letf (((symbol-function 'auth-source-pass-entries)
+                   (lambda () '("pg/dev")))
+                  ((symbol-function 'auth-source-pass-parse-entry)
+                   (lambda (entry)
+                     (should (equal entry "pg/dev"))
+                     '(("secret" . "profile-secret") ("user" . "reader")
+                       ("host" . "db.example") ("port" . "5432")))))
+          (should (equal (org-babel-execute:clutch
+                          "select 17" '((:connection . "dev") (:max-rows . "nil")))
+                         '(("n") hline (17))))
+          (should (equal (plist-get connected :password) expected-password))
+          (should (equal (plist-get connected :pass-entry)
+                         (plist-get overrides :pass-entry)))
+          (should (equal (plist-get connected :user) "reader"))
+          (should (equal clutch-connection-alist before)))))))
 
 (ert-deftest ob-clutch-test-resolve-connection-inline-default-port ()
   "Test inline mysql connection defaults to port 3306."
@@ -158,19 +191,49 @@
    (ob-clutch--resolve-connection '() 'sqlite)
    :type 'user-error))
 
+(ert-deftest ob-clutch-test-resolve-connection-inline-defaults-and-headers ()
+  "Inline params default local host/port, preserve order, and populate headers."
+  (dolist (case '((mysql 3306) (pg 5432)))
+    (pcase-let* ((`(,backend ,port) case)
+                 (conn-params (ob-clutch--resolve-connection
+                               '((:user . "u") (:pass-entry . "db/dev"))
+                               backend)))
+      (should (eq (plist-get conn-params :backend) backend))
+      (should (equal (plist-get conn-params :host) "127.0.0.1"))
+      (should (= (plist-get conn-params :port) port))
+      (should (equal (plist-get conn-params :pass-entry) "db/dev"))))
+  (let ((jdbc-params (ob-clutch--resolve-connection
+                      '((:backend . jdbc)
+                        (:url . "jdbc:h2:mem:test")
+                        (:user . "sa")
+                        (:pass-entry . "db/jdbc")
+                        (:manual-commit . "yes"))
+                      nil)))
+    (should-not (plist-member jdbc-params :host))
+    (should-not (plist-member jdbc-params :port))
+    (should (equal (plist-get jdbc-params :pass-entry) "db/jdbc"))
+    (should (eq (plist-get jdbc-params :manual-commit) t)))
+  (should (equal (ob-clutch--params-alist-to-plist
+                  '((:tls . "no") (:port . "5432") (:host . "db.local")
+                    (:ignored . "x"))
+                  '(:host :port :tls))
+                 '(:host "db.local" :port 5432 :tls nil)))
+  (dolist (key '(connection backend host port user password database pass-entry
+                 ssh-host tramp-default-directory url driver-class sid schema
+                 catalog tls ssl-mode sslmode manual-commit connect-timeout
+                 read-idle-timeout query-timeout rpc-timeout max-rows async))
+    (should (eq (alist-get key org-babel-header-args:clutch) :any)))
+  (should (= (length org-babel-header-args:clutch) 25)))
+
 (ert-deftest ob-clutch-test-connect-caches-live-connection ()
   "Test `ob-clutch--connect' reuses live cached connections."
   (let ((clutch-connection-alist nil)
-        (ob-clutch--connection-cache (make-hash-table :test 'equal))
         (created 0))
-    (cl-letf (((symbol-function 'clutch-prepare-connection-params)
-               (lambda (params _source-default-directory) params))
-              ((symbol-function 'clutch-open-connection)
-               (lambda (_params)
+    (ob-clutch-test--with-clutch
+        (:live-p (lambda (_conn) t)
+         :open (lambda (_params)
                  (cl-incf created)
                  (list :conn-id created)))
-              ((symbol-function 'clutch-db-live-p)
-               (lambda (_conn) t)))
       (let* ((params '((:host . "127.0.0.1") (:user . "u")))
              (c1 (ob-clutch--connect params 'mysql))
              (c2 (ob-clutch--connect params 'mysql)))
@@ -178,22 +241,18 @@
         (should (= created 1))))))
 
 (ert-deftest ob-clutch-test-connect-closes-dead-cached-connection ()
-  "A dead cached connection is closed, releasing its transport, before
-a new one replaces it, and the cache closes its connections the same way."
+  "A dead cached connection is closed before a new one replaces it.
+Closing the cache via `ob-clutch--disconnect-all' releases connections
+the same way."
   (let ((clutch-connection-alist nil)
-        (ob-clutch--connection-cache (make-hash-table :test 'equal))
         (created 0)
         closed)
-    (cl-letf (((symbol-function 'clutch-prepare-connection-params)
-               (lambda (params _source-default-directory) params))
-              ((symbol-function 'clutch-open-connection)
-               (lambda (_params)
+    (ob-clutch-test--with-clutch
+        (:live-p (lambda (conn) (not (equal conn '(:conn-id 1))))
+         :open (lambda (_params)
                  (cl-incf created)
-                 (list :conn-id created)))
-              ((symbol-function 'clutch-db-live-p)
-               (lambda (conn) (not (equal conn '(:conn-id 1)))))
-              ((symbol-function 'clutch-close-connection)
-               (lambda (conn) (push conn closed))))
+                 (list :conn-id created))
+         :close (lambda (conn) (push conn closed)))
       (let* ((params '((:host . "127.0.0.1") (:user . "u")))
              (dead (ob-clutch--connect params 'mysql))
              (fresh (ob-clutch--connect params 'mysql)))
@@ -211,22 +270,16 @@ a new one replaces it, and the cache closes its connections the same way."
                       :user "root" :database "demo"))))
         connected
         queried)
-    (cl-letf (((symbol-function 'clutch-db-live-p)
-               (lambda (_conn) nil))
-              ((symbol-function 'clutch-prepare-connection-params)
-               (lambda (params _source-default-directory) params))
-              ((symbol-function 'clutch-open-connection)
-               (lambda (params)
+    (ob-clutch-test--with-clutch
+        (:open (lambda (params)
                  (setq connected params)
                  (should (eq (plist-get params :backend) 'mysql))
                  (should (equal (plist-get params :database) "demo"))
-                 'fake-conn))
-              ((symbol-function 'org-babel-expand-body:generic)
-               (lambda (body _params) body))
-              ((symbol-function 'clutch-db-query)
-               (lambda (conn sql)
-                 (setq queried (list conn sql))
-                 (make-clutch-db-result :columns nil :rows nil :affected-rows 1))))
+                 'fake-conn)
+         :expand (lambda (body _params) body)
+         :query (lambda (conn sql)
+                  (setq queried (list conn sql))
+                  (make-clutch-db-result :columns nil :rows nil :affected-rows 1)))
       (should (equal (org-babel-execute:clutch
                       "select 1"
                       '((:connection . "demo") (:max-rows . "nil")))
@@ -236,24 +289,18 @@ a new one replaces it, and the cache closes its connections the same way."
       (should (equal queried '(fake-conn "select 1"))))))
 
 (ert-deftest ob-clutch-test-generic-execute-accepts-saved-connection-without-entry-backend ()
-  "Generic clutch Babel blocks should default saved connections without :backend to mysql."
+  "Generic clutch blocks default saved connections without :backend to mysql."
   (let ((clutch-connection-alist
          '(("demo" . (:host "127.0.0.1" :port 3306
                       :user "root" :database "demo"))))
         connected)
-    (cl-letf (((symbol-function 'clutch-db-live-p)
-               (lambda (_conn) nil))
-              ((symbol-function 'clutch-prepare-connection-params)
-               (lambda (params _source-default-directory) params))
-              ((symbol-function 'clutch-open-connection)
-               (lambda (params)
+    (ob-clutch-test--with-clutch
+        (:open (lambda (params)
                  (setq connected params)
-                 'fake-conn))
-              ((symbol-function 'org-babel-expand-body:generic)
-               (lambda (body _params) body))
-              ((symbol-function 'clutch-db-query)
-               (lambda (_conn _sql)
-                 (make-clutch-db-result :columns nil :rows nil :affected-rows 1))))
+                 'fake-conn)
+         :expand (lambda (body _params) body)
+         :query (lambda (_conn _sql)
+                  (make-clutch-db-result :columns nil :rows nil :affected-rows 1)))
       (should (equal (org-babel-execute:clutch
                       "select 1"
                       '((:connection . "demo")))
@@ -262,7 +309,7 @@ a new one replaces it, and the cache closes its connections the same way."
       (should (equal (plist-get connected :database) "demo")))))
 
 (ert-deftest ob-clutch-test-generic-execute-errors-when-backend-and-connection-missing ()
-  "Generic clutch Babel blocks should error clearly when both backend and connection are absent."
+  "Generic clutch blocks error when both backend and connection are absent."
   (should-error
    (org-babel-execute:clutch "select 1" nil)
    :type 'user-error))
@@ -271,20 +318,12 @@ a new one replaces it, and the cache closes its connections the same way."
   "Run BODY with a fake connection whose queries return ROWS.
 Each SQL string sent to the connection is pushed onto the variable SENT."
   (declare (indent 2))
-  `(let ((ob-clutch--connection-cache (make-hash-table :test 'equal)))
-     (cl-letf (((symbol-function 'clutch-db-live-p) (lambda (_conn) nil))
-               ((symbol-function 'clutch-prepare-connection-params)
-                (lambda (params _dir) params))
-               ((symbol-function 'clutch-open-connection)
-                (lambda (_params) 'fake-conn))
-               ((symbol-function 'org-babel-expand-body:generic)
-                (lambda (body _params) body))
-               ((symbol-function 'clutch-db-query)
-                (lambda (_conn sql)
-                  (push sql ,sent)
-                  (make-clutch-db-result :columns '((:name "id"))
-                                         :rows ,rows))))
-       ,@body)))
+  `(ob-clutch-test--with-clutch
+       (:expand (lambda (body _params) body)
+        :query (lambda (_conn sql)
+                 (push sql ,sent)
+                 (ob-clutch-test--ok ,rows)))
+     ,@body))
 
 (defun ob-clutch-test--run (sql &rest params)
   "Run SQL as a mysql block with the extra header PARAMS."
@@ -363,34 +402,27 @@ A limit of the query's own still cuts the rows Clutch returns."
                          '(("id") hline (1) hline
                            ("First 1 rows shown, more follow")))))))))
 
+(defvar ob-clutch-test--interrupts nil
+  "Connections `clutch-db-interrupt-query' was called on.")
+
 (defmacro ob-clutch-test--with-async (started &rest body)
   "Run BODY with a fake backend that starts statements and waits.
 Each statement started on it is pushed, as (CONN SQL CALLBACK), onto the
 variable STARTED; calling CALLBACK finishes it.  Interrupts are pushed
 onto `ob-clutch-test--interrupts'."
   (declare (indent 1))
-  `(let ((ob-clutch--connection-cache (make-hash-table :test 'equal))
-         (ob-clutch--jobs nil)
+  `(let ((ob-clutch--jobs nil)
          (ob-clutch-test--interrupts nil))
-     (cl-letf (((symbol-function 'clutch-db-live-p) (lambda (_conn) nil))
-               ((symbol-function 'clutch-prepare-connection-params)
-                (lambda (params _dir) params))
-               ((symbol-function 'clutch-open-connection)
-                (lambda (params) (intern (format "conn-%s" (plist-get params :port)))))
-               ((symbol-function 'clutch-db-query-async)
-                (lambda (conn sql callback)
-                  (push (list conn sql callback) ,started)
-                  t))
-               ((symbol-function 'clutch-db-interrupt-query)
-                (lambda (conn) (push conn ob-clutch-test--interrupts) t)))
+     (ob-clutch-test--with-clutch
+         (:open (lambda (params)
+                  (intern (format "conn-%s" (plist-get params :port))))
+          :query-async (lambda (conn sql callback)
+                         (push (list conn sql callback) ,started)
+                         t)
+          :interrupt (lambda (conn)
+                       (push conn ob-clutch-test--interrupts)
+                       t))
        ,@body)))
-
-(defvar ob-clutch-test--interrupts nil
-  "Connections `clutch-db-interrupt-query' was called on.")
-
-(defun ob-clutch-test--ok (rows)
-  "Return a `clutch-db-result' with one column `id' and ROWS."
-  (make-clutch-db-result :columns '((:name "id")) :rows rows))
 
 (defun ob-clutch-test--block (sql &optional port extra)
   "Return Org text for an async mysql block running SQL on PORT.
@@ -542,7 +574,7 @@ EXTRA is more header arguments."
           (should-not ob-clutch--jobs))))))
 
 (ert-deftest ob-clutch-test-async-append-replaces-only-the-placeholder ()
-  "`:results append' keeps earlier results, also wider ones, and leaves no placeholder."
+  "`:results append' keeps earlier results and leaves no placeholder."
   (dolist (mode '("append" "prepend"))
     (let (started)
       (ob-clutch-test--with-async started
@@ -600,7 +632,8 @@ EXTRA is more header arguments."
         (should-not ob-clutch--jobs)))))
 
 (ert-deftest ob-clutch-test-async-failure-to-show-does-not-stall-the-queue ()
-  "A result that cannot be shown, as in a read-only buffer, still starts the next job."
+  "A result that cannot be shown still starts the next job.
+For example, a read-only buffer reports the failure without stalling."
   (let (started)
     (ob-clutch-test--with-async started
       (ob-clutch-test--in-org (concat (ob-clutch-test--block "select 1") "\n"
@@ -621,12 +654,8 @@ EXTRA is more header arguments."
   "Finishing a statement whose buffer is gone does nothing and moves on."
   (let (started)
     (ob-clutch-test--with-async started
-      (with-temp-buffer
-        (org-mode)
-        (let ((org-confirm-babel-evaluate nil))
-          (insert (ob-clutch-test--block "select 1"))
-          (goto-char (point-min))
-          (org-babel-execute-src-block)))
+      (ob-clutch-test--in-org (ob-clutch-test--block "select 1")
+        (org-babel-execute-src-block))
       (funcall (nth 2 (car started)) (ob-clutch-test--ok '((1))) nil)
       (should-not ob-clutch--jobs))))
 
@@ -660,9 +689,11 @@ EXTRA is more header arguments."
 
 (ert-deftest ob-clutch-test-cancel-needs-an-async-run ()
   "Cancelling a block that has no pending run is a user error."
-  (ob-clutch-test--with-async started
-    (ob-clutch-test--in-org (ob-clutch-test--block "select 1")
-      (should-error (ob-clutch-cancel-block-at-point) :type 'user-error))))
+  (let (started)
+    (ob-clutch-test--with-async started
+      (ob-clutch-test--in-org (ob-clutch-test--block "select 1")
+        (should-error (ob-clutch-cancel-block-at-point) :type 'user-error))
+      (should-not started))))
 
 (ert-deftest ob-clutch-test-block-without-async-still-blocks ()
   "Without `:async yes' the block runs through `clutch-db-query'."
@@ -679,16 +710,12 @@ EXTRA is more header arguments."
 (ert-deftest ob-clutch-test-inline-jdbc-driver-class-reaches-connect ()
   "Babel's public executor passes the explicit JDBC driver to Clutch."
   (require 'clutch-db-jdbc)
-  (let ((ob-clutch--connection-cache (make-hash-table :test 'equal))
-        captured)
-    (cl-letf (((symbol-function 'clutch-prepare-connection-params)
-               (lambda (params _directory) params))
-              ((symbol-function 'clutch-open-connection)
-               (lambda (params) (setq captured params) 'audit-conn))
-              ((symbol-function 'clutch-db-query)
-               (lambda (_conn _sql)
-                 (make-clutch-db-result
-                  :columns '((:name "answer")) :rows '((42))))))
+  (let (captured)
+    (ob-clutch-test--with-clutch
+        (:open (lambda (params) (setq captured params) 'audit-conn)
+         :query (lambda (_conn _sql)
+                  (make-clutch-db-result
+                   :columns '((:name "answer")) :rows '((42)))))
       (should (equal (org-babel-execute:clutch
                       "SELECT 42" '((:backend . "jdbc")
                                     (:url . "jdbc:h2:mem:audit")
