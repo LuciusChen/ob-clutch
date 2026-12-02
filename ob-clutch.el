@@ -166,7 +166,7 @@ of rows already make Emacs unresponsive for seconds."
   ;; Forward obsolete `:tramp' so Clutch can reject it with its own message.
   (let ((transport (append ob-clutch--transport-inline-param-keys '(:tramp))))
     (if (eq backend 'sqlite)
-        (cons :database transport)
+        (append '(:database :pass-entry) transport)
       (append ob-clutch--common-inline-param-keys
               (alist-get backend ob-clutch--backend-inline-param-keys
                          (alist-get 'jdbc ob-clutch--backend-inline-param-keys))

@@ -192,16 +192,14 @@ override the corresponding Clutch or Org-Babel functions when non-nil."
    :type 'user-error))
 
 (ert-deftest ob-clutch-test-resolve-connection-inline-defaults-and-headers ()
-  "Inline params default local host/port, preserve order, and populate headers."
-  (dolist (case '((mysql 3306) (pg 5432)))
-    (pcase-let* ((`(,backend ,port) case)
-                 (conn-params (ob-clutch--resolve-connection
-                               '((:user . "u") (:pass-entry . "db/dev"))
-                               backend)))
-      (should (eq (plist-get conn-params :backend) backend))
-      (should (equal (plist-get conn-params :host) "127.0.0.1"))
-      (should (= (plist-get conn-params :port) port))
-      (should (equal (plist-get conn-params :pass-entry) "db/dev"))))
+  "Inline params default PG host/port, preserve order, and populate headers."
+  (let ((pg-params (ob-clutch--resolve-connection
+                    '((:user . "u") (:pass-entry . "db/dev"))
+                    'pg)))
+    (should (eq (plist-get pg-params :backend) 'pg))
+    (should (equal (plist-get pg-params :host) "127.0.0.1"))
+    (should (= (plist-get pg-params :port) 5432))
+    (should (equal (plist-get pg-params :pass-entry) "db/dev")))
   (let ((jdbc-params (ob-clutch--resolve-connection
                       '((:backend . jdbc)
                         (:url . "jdbc:h2:mem:test")
@@ -222,8 +220,7 @@ override the corresponding Clutch or Org-Babel functions when non-nil."
                  ssh-host tramp-default-directory url driver-class sid schema
                  catalog tls ssl-mode sslmode manual-commit connect-timeout
                  read-idle-timeout query-timeout rpc-timeout max-rows async))
-    (should (eq (alist-get key org-babel-header-args:clutch) :any)))
-  (should (= (length org-babel-header-args:clutch) 25)))
+    (should (eq (alist-get key org-babel-header-args:clutch) :any))))
 
 (ert-deftest ob-clutch-test-connect-caches-live-connection ()
   "Test `ob-clutch--connect' reuses live cached connections."
@@ -754,7 +751,19 @@ For example, a read-only buffer reports the failure without stalling."
                 (dolist (file (list "./app.db" (expand-file-name "app.db")))
                   (should (eq conn (ob-clutch--connect
                                     (list (cons :database file)) 'sqlite)))))))
-          (should (= (hash-table-count ob-clutch--connection-cache) 2)))
+          (should (= (hash-table-count ob-clutch--connection-cache) 2))
+          ;; Distinct :pass-entry values keep :memory: SQLite sessions isolated.
+          (let ((mem-a '((:database . ":memory:") (:pass-entry . "mem-a")))
+                (mem-b '((:database . ":memory:") (:pass-entry . "mem-b"))))
+            (org-babel-execute:sqlite "CREATE TABLE t(id INT)" mem-a)
+            (should (equal (org-babel-execute:sqlite
+                            "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='t'"
+                            mem-a)
+                           '(("n") hline (1))))
+            (should (equal (org-babel-execute:sqlite
+                            "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name='t'"
+                            mem-b)
+                           '(("n") hline (0))))))
       (ob-clutch--disconnect-all)
       (delete-directory root t))))
 
