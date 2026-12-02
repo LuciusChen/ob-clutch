@@ -89,60 +89,37 @@ of rows already make Emacs unresponsive for seconds."
 (defvar org-babel-default-header-args:sqlite '((:results . "table"))
   "Default header arguments for sqlite source blocks.")
 
+(defconst ob-clutch--common-inline-param-keys
+  '(:host :port :user :password :database :pass-entry
+    :connect-timeout :read-idle-timeout)
+  "Inline connection keys shared by networked backends.")
+
+(defconst ob-clutch--transport-inline-param-keys
+  '(:ssh-host :tramp-default-directory)
+  "Supported inline transport connection keys.")
+
+(defconst ob-clutch--backend-inline-param-keys
+  '((mysql :tls :ssl-mode)
+    (pg :schema :tls :sslmode :query-timeout)
+    (jdbc :url :driver-class :sid :schema :catalog
+          :manual-commit :query-timeout :rpc-timeout))
+  "Backend-specific inline connection keys beyond the common networked set.")
+
 (defconst org-babel-header-args:clutch
-  '((connection . :any)
-    (backend . :any)
-    (host . :any)
-    (port . :any)
-    (user . :any)
-    (password . :any)
-    (database . :any)
-    (pass-entry . :any)
-    (ssh-host . :any)
-    (tramp-default-directory . :any)
-    (url . :any)
-    (driver-class . :any)
-    (sid . :any)
-    (schema . :any)
-    (catalog . :any)
-    (tls . :any)
-    (ssl-mode . :any)
-    (sslmode . :any)
-    (manual-commit . :any)
-    (connect-timeout . :any)
-    (read-idle-timeout . :any)
-    (query-timeout . :any)
-    (rpc-timeout . :any)
-    (max-rows . :any)
-    (async . :any))
+  (mapcar (lambda (key)
+            (cons (intern (substring (symbol-name key) 1)) :any))
+          (cl-remove-duplicates
+           (append '(:connection :backend)
+                   ob-clutch--common-inline-param-keys
+                   ob-clutch--transport-inline-param-keys
+                   (apply #'append
+                          (mapcar #'cdr ob-clutch--backend-inline-param-keys))
+                   '(:max-rows :async))
+           :from-end t))
   "Clutch-specific header arguments for source blocks.")
 
 (defvar ob-clutch--connection-cache (make-hash-table :test 'equal)
   "Cache of live DB connections keyed by backend+connection parameters.")
-
-(defconst ob-clutch--transport-inline-param-keys
-  '(:ssh-host :tramp :tramp-default-directory)
-  "Transport keys forwarded to Clutch so it can also reject obsolete `:tramp'.")
-
-(defconst ob-clutch--mysql-inline-param-keys
-  '(:host :port :user :password :database :tls :ssl-mode
-    :connect-timeout :read-idle-timeout)
-  "Supported inline mysql connection keys.")
-
-(defconst ob-clutch--pg-inline-param-keys
-  '(:host :port :user :password :database :schema :tls :sslmode
-    :connect-timeout :read-idle-timeout :query-timeout)
-  "Supported inline PostgreSQL connection keys.")
-
-(defconst ob-clutch--sqlite-inline-param-keys
-  '(:database)
-  "Supported inline SQLite connection keys.")
-
-(defconst ob-clutch--jdbc-inline-param-keys
-  '(:host :port :user :password :database :url :driver-class :sid :schema :catalog
-          :manual-commit :connect-timeout :read-idle-timeout :query-timeout
-          :rpc-timeout)
-  "Supported inline JDBC connection keys.")
 
 (defconst ob-clutch--numeric-header-keys
   '(:port :connect-timeout :read-idle-timeout :query-timeout :rpc-timeout)
@@ -186,23 +163,22 @@ of rows already make Emacs unresponsive for seconds."
 
 (defun ob-clutch--inline-param-keys (backend)
   "Return supported inline connection keys for BACKEND."
-  (append
-   (pcase backend
-     ('mysql ob-clutch--mysql-inline-param-keys)
-     ('pg ob-clutch--pg-inline-param-keys)
-     ('sqlite ob-clutch--sqlite-inline-param-keys)
-     (_ ob-clutch--jdbc-inline-param-keys))
-   ob-clutch--transport-inline-param-keys))
+  ;; Forward obsolete `:tramp' so Clutch can reject it with its own message.
+  (let ((transport (append ob-clutch--transport-inline-param-keys '(:tramp))))
+    (if (eq backend 'sqlite)
+        (append '(:database :pass-entry) transport)
+      (append ob-clutch--common-inline-param-keys
+              (alist-get backend ob-clutch--backend-inline-param-keys
+                         (alist-get 'jdbc ob-clutch--backend-inline-param-keys))
+              transport))))
 
 (defun ob-clutch--params-alist-to-plist (params keys)
   "Return Babel PARAMS as a plist containing only KEYS."
   (let (out)
-    (dolist (key keys out)
+    (dolist (key keys (nreverse out))
       (when-let* ((entry (assq key params)))
-        (setq out
-              (append out
-                      (list key
-                            (ob-clutch--coerce-header-value key (cdr entry)))))))))
+        (push key out)
+        (push (ob-clutch--coerce-header-value key (cdr entry)) out)))))
 
 (defun ob-clutch--max-rows (params)
   "Return the effective :max-rows limit for Babel PARAMS."
@@ -224,28 +200,18 @@ or has a row limit of its own, and a nil MAX-ROWS leave SQL unchanged."
   "Build inline connection params from Babel PARAMS for BACKEND."
   (let ((conn-params (ob-clutch--params-alist-to-plist
                       params (ob-clutch--inline-param-keys backend))))
-    (pcase backend
-      ('sqlite
-       (unless (plist-get conn-params :database)
-         (user-error "Missing :database for sqlite block"))
-       conn-params)
-      (_
-       (unless (plist-get conn-params :user)
-         (user-error "Missing :user (or use :connection)"))
-       (unless (or (plist-get conn-params :url)
-                   (plist-get conn-params :host))
-         (pcase backend
-           ('mysql
-            (setq conn-params (plist-put conn-params :host "127.0.0.1")))
-           ('pg
-            (setq conn-params (plist-put conn-params :host "127.0.0.1")))))
-       (unless (plist-get conn-params :port)
-         (pcase backend
-           ('mysql
-            (setq conn-params (plist-put conn-params :port 3306)))
-           ('pg
-            (setq conn-params (plist-put conn-params :port 5432)))))
-       conn-params))))
+    (if (eq backend 'sqlite)
+        (unless (plist-get conn-params :database)
+          (user-error "Missing :database for sqlite block"))
+      (unless (plist-get conn-params :user)
+        (user-error "Missing :user (or use :connection)"))
+      (when-let* ((default-port (alist-get backend '((mysql . 3306) (pg . 5432)))))
+        (unless (or (plist-get conn-params :url)
+                    (plist-get conn-params :host))
+          (setq conn-params (plist-put conn-params :host "127.0.0.1")))
+        (unless (plist-get conn-params :port)
+          (setq conn-params (plist-put conn-params :port default-port)))))
+    conn-params))
 
 (defun ob-clutch--resolve-connection (params default-backend)
   "Return a Clutch connection plist from Babel PARAMS.
@@ -262,8 +228,6 @@ DEFAULT-BACKEND is used by language-specific executors."
                         (user-error
                          "Missing :backend for clutch block (or use :connection to reference a saved connection)")))
            (conn-params (ob-clutch--inline-params params backend)))
-      (when-let* ((pass-entry (cdr (assq :pass-entry params))))
-        (setq conn-params (plist-put conn-params :pass-entry pass-entry)))
       (plist-put conn-params :backend backend))))
 
 (defun ob-clutch--connect (params default-backend)
