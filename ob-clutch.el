@@ -327,7 +327,7 @@ DEFAULT-BACKEND is used by language-specific executors."
   marker                                ; start of the source block
   id                                    ; text that tells its result apart
   result-params
-  (state 'queued))                      ; `queued' or `running'
+  state)                                ; `queued' or `running'
 
 (defvar ob-clutch--jobs nil
   "Unfinished jobs, oldest first.
@@ -343,8 +343,7 @@ Do nothing when the buffer is gone or the result no longer is that row,
 alone unless `:results' appends or prepends: an edited result, or a newer
 run of the block, is left as it is.  An error from FN, as in a read-only
 buffer, is reported and does not stop the jobs behind this one."
-  (when-let* ((buffer (marker-buffer (ob-clutch--job-marker job)))
-              ((buffer-live-p buffer)))
+  (when-let* ((buffer (marker-buffer (ob-clutch--job-marker job))))
     (with-current-buffer buffer
       (save-excursion
         (goto-char (ob-clutch--job-marker job))
@@ -375,17 +374,6 @@ buffer, is reported and does not stop the jobs behind this one."
                             (ob-clutch--job-id job)
                             (error-message-string err)))))))))
 
-(defun ob-clutch--job-status (job)
-  "Show in JOB's placeholder whether the job is running or queued."
-  (ob-clutch--with-placeholder
-   job (lambda (beg end)
-         (goto-char beg)
-         (delete-region beg end)
-         (insert (format "| %s %s |"
-                         (if (eq (ob-clutch--job-state job) 'running)
-                             "Running" "Queued")
-                         (ob-clutch--job-id job))))))
-
 (defun ob-clutch--job-show (job value)
   "Show VALUE as the result of JOB's block, in place of its placeholder."
   (ob-clutch--with-placeholder
@@ -399,7 +387,6 @@ buffer, is reported and does not stop the jobs behind this one."
 (defun ob-clutch--job-start (job)
   "Start JOB's statement without blocking Emacs and return non-nil.
 Return nil, starting nothing, when its backend cannot do that."
-  (setf (ob-clutch--job-state job) 'running)
   (clutch-db-query-async
    (ob-clutch--job-conn job) (ob-clutch--job-sql job)
    (lambda (result error) (ob-clutch--job-finish job result error))))
@@ -409,7 +396,11 @@ Return nil, starting nothing, when its backend cannot do that."
 A job that fails to start shows the error and the job after it starts."
   (when-let* ((next (cl-find conn ob-clutch--jobs :key #'ob-clutch--job-conn)))
     (setf (ob-clutch--job-state next) 'running)
-    (ob-clutch--job-status next)
+    (ob-clutch--with-placeholder
+     next (lambda (beg end)
+            (goto-char beg)
+            (delete-region beg end)
+            (insert (format "| Running %s |" (ob-clutch--job-id next)))))
     (condition-case err
         (ob-clutch--job-start next)
       (error (ob-clutch--job-finish next nil err)))))
@@ -431,14 +422,15 @@ for a connection that an earlier block still uses waits for it, since the
 connection refuses other work meanwhile.  A backend that cannot run SQL
 without blocking returns the result at once.  MAX-ROWS limits the rows
 and PARAMS are the block's header arguments."
-  (let* ((job (ob-clutch--make-job
+  (let* ((waiting (cl-find conn ob-clutch--jobs :key #'ob-clutch--job-conn))
+         (job (ob-clutch--make-job
+               :state (if waiting 'queued 'running)
                :conn conn :sql sql :max-rows max-rows
                :marker (save-excursion
                          (goto-char (org-babel-where-is-src-block-head))
                          (point-marker))
                :id (format "ob-clutch-%d" (cl-incf ob-clutch--job-counter))
-               :result-params (cdr (assq :result-params params))))
-         (waiting (cl-find conn ob-clutch--jobs :key #'ob-clutch--job-conn)))
+               :result-params (cdr (assq :result-params params)))))
     (if (or waiting (ob-clutch--job-start job))
         (progn
           (setq ob-clutch--jobs (append ob-clutch--jobs (list job)))
