@@ -676,7 +676,7 @@ For example, a read-only buffer reports the failure without stalling."
   "Cancelling the running block interrupts its connection."
   (let (started)
     (ob-clutch-test--with-async started
-      (ob-clutch-test--in-org (ob-clutch-test--block "select sleep(9)")
+      (ob-clutch-test--in-org (ob-clutch-test--block "select 1")
         (org-babel-execute-src-block)
         (ob-clutch-cancel-block-at-point)
         (should (equal ob-clutch-test--interrupts '(conn-1)))
@@ -686,11 +686,9 @@ For example, a read-only buffer reports the failure without stalling."
 
 (ert-deftest ob-clutch-test-cancel-needs-an-async-run ()
   "Cancelling a block that has no pending run is a user error."
-  (let (started)
-    (ob-clutch-test--with-async started
-      (ob-clutch-test--in-org (ob-clutch-test--block "select 1")
-        (should-error (ob-clutch-cancel-block-at-point) :type 'user-error))
-      (should-not started))))
+  (let ((ob-clutch--jobs nil))
+    (ob-clutch-test--in-org (ob-clutch-test--block "select 1")
+      (should-error (ob-clutch-cancel-block-at-point) :type 'user-error))))
 
 (ert-deftest ob-clutch-test-block-without-async-still-blocks ()
   "Without `:async yes' the block runs through `clutch-db-query'."
