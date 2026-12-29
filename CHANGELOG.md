@@ -2,6 +2,10 @@
 
 Notable user-visible changes are recorded here.
 
+## Unreleased
+
+- With `:results append` or `prepend`, asynchronous writes now show each affected-row count instead of leaving a `Running` or `Queued` placeholder.
+
 ## 0.2.2 - 2026-12-02
 
 - Negative or fractional numeric headers such as `:max-rows` now report the invalid argument before executing the block.

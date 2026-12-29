@@ -62,7 +62,7 @@ SELECT pg_sleep(30), count(*) FROM orders;
 ,#+end_src
 #+end_src
 
-While running, =#+RESULTS:= shows =Running ob-clutch-N= and is replaced with the result table (or =Error: ...=) when done. Blocks sharing the same connection queue one after another (=Queued ob-clutch-N=); blocks on different connections run concurrently. Re-running a block does not cancel its earlier run, though only the latest run writes back, and a result you manually edited or deleted in the meantime is left untouched (also works with =:results append= and =:results prepend=).
+While running, =#+RESULTS:= shows =Running ob-clutch-N= and is replaced with the result table (or =Error: ...=) when done. Blocks sharing the same connection queue one after another (=Queued ob-clutch-N=); blocks on different connections run concurrently. Re-running a block leaves earlier runs active. By default only the latest run writes back. With =:results append= or =:results prepend=, each run keeps its result, including affected-row counts as table rows. Edited or deleted placeholders are left alone.
 
 Use =M-x ob-clutch-cancel-block-at-point= to cancel the latest run of the block at point: queued runs are dropped (=Cancelled=), while running statements are interrupted on the server and show the cancellation error (or the result if the query had already finished). A synchronous block targeting a connection busy with an async block fails with a busy error; add =:async yes= to queue it instead.
 

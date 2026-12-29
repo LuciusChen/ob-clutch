@@ -301,6 +301,11 @@ while a statement runs.")
 (defvar ob-clutch--job-counter 0
   "Number of jobs created, which numbers the next one.")
 
+(defun ob-clutch--keep-results-p (job)
+  "Return non-nil for JOB with `:results append' or `:results prepend'."
+  (let ((params (ob-clutch--job-result-params job)))
+    (or (member "append" params) (member "prepend" params))))
+
 (defun ob-clutch--with-placeholder (job fn)
   "Call FN with the bounds of JOB's placeholder row, in its block's buffer.
 Do nothing when the buffer is gone or the result no longer is that row,
@@ -312,28 +317,23 @@ buffer, is reported and does not stop the jobs behind this one."
       (save-excursion
         (goto-char (ob-clutch--job-marker job))
         (when-let* ((start (org-babel-where-is-src-block-result))
-                    (end (save-excursion (goto-char start) (org-babel-result-end)))
-                    (body (save-excursion
-                            (goto-char start)
-                            (when (looking-at "[ \t]*#\\+RESULTS.*\n")
-                              (goto-char (match-end 0)))
-                            (point)))
+                    (body (progn (goto-char start) (forward-line) (point)))
+                    ;; An earlier text result can precede the placeholder table.
+                    (end (save-excursion
+                           (goto-char (org-babel-result-end))
+                           (if (looking-at-p "[ \t]*|")
+                               (org-babel-result-end)
+                             (point))))
                     (row (format "| *\\(?:Queued\\|Running\\) %s\\(?: *|\\)+"
                                  (regexp-quote (ob-clutch--job-id job))))
-                    (bounds (save-excursion
-                              (goto-char start)
-                              (and (re-search-forward
-                                    (concat "^[ \t]*\\(" row "\\)$") end t)
-                                   (cons (match-beginning 1) (match-end 1)))))
-                    ((or (cl-intersection '("append" "prepend")
-                                          (ob-clutch--job-result-params job)
-                                          :test #'equal)
+                    ((or (ob-clutch--keep-results-p job)
                          (string-match-p
                           (concat "\\`" row "\\'")
                           (string-trim
-                           (buffer-substring-no-properties body end))))))
+                           (buffer-substring-no-properties body end)))))
+                    ((re-search-forward (concat "^[ \t]*\\(" row "\\)$") end t)))
           (condition-case err
-              (funcall fn (car bounds) (cdr bounds))
+              (funcall fn (match-beginning 1) (match-end 1))
             (error (message "ob-clutch: cannot show the result of %s: %s"
                             (ob-clutch--job-id job)
                             (error-message-string err)))))))))
@@ -376,7 +376,11 @@ A job that fails to start shows the error and the job after it starts."
       (ob-clutch--job-show
        job (if error
                (format "Error: %s" (error-message-string error))
-             (ob-clutch--result-table result (ob-clutch--job-max-rows job))))
+             ;; Keep write counts and placeholders in the same Org table.
+             (let ((value (ob-clutch--result-table result (ob-clutch--job-max-rows job))))
+               (if (and (stringp value) (ob-clutch--keep-results-p job))
+                   (list (list value))
+                 value))))
     (ob-clutch--start-next (ob-clutch--job-conn job))))
 
 (defun ob-clutch--run-async (conn sql max-rows params)

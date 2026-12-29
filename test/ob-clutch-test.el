@@ -571,22 +571,27 @@ EXTRA is more header arguments."
           (should-not ob-clutch--jobs))))))
 
 (ert-deftest ob-clutch-test-async-append-replaces-only-the-placeholder ()
-  "`:results append' keeps earlier results and leaves no placeholder."
+  "Repeated writes and queries keep both results in the requested order."
   (dolist (mode '("append" "prepend"))
-    (let (started)
-      (ob-clutch-test--with-async started
-        (ob-clutch-test--in-org
-            (ob-clutch-test--block "select 1" nil (format ":results %s table" mode))
-          (org-babel-execute-src-block)
-          (funcall (nth 2 (car started))
-                   (make-clutch-db-result :columns '((:name "id") (:name "name"))
-                                          :rows '((1 "a")))
-                   nil)
-          (org-babel-execute-src-block)
-          (funcall (nth 2 (car started)) (ob-clutch-test--ok '((2))) nil)
-          (should-not (string-match-p "Running\\|Queued" (buffer-string)))
-          (should (string-match-p "| *1 *|" (buffer-string)))
-          (should (string-match-p "| *2 *|" (buffer-string))))))))
+    (dolist (write '(nil t))
+      (let ((sql (if write "update orders set sent = 1 where sent = 0"
+                   "select id, name from customers limit 1"))
+            started)
+        (ob-clutch-test--with-async started
+          (ob-clutch-test--in-org
+              (ob-clutch-test--block sql nil (format ":results %s table" mode))
+            (dolist (n '(1 0))
+              (org-babel-execute-src-block)
+              (funcall (nth 2 (car started))
+                       (if write (make-clutch-db-result :affected-rows n)
+                         (make-clutch-db-result :columns '((:name "id") (:name "name"))
+                                                :rows (list (list n "Ann"))))
+                       nil))
+            (let* ((text (ob-clutch-test--results))
+                   (first (string-match (if write "Affected rows: 1" "| *1 *|") text))
+                   (second (string-match (if write "Affected rows: 0" "| *0 *|") text)))
+              (should-not (string-match-p "Running\\|Queued" text))
+              (should (if (equal mode "append") (< first second) (> first second))))))))))
 
 (ert-deftest ob-clutch-test-async-result-keeps-a-note-added-to-the-placeholder ()
   "A note added to the placeholder row while the statement runs survives."
