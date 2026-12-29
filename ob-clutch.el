@@ -55,6 +55,7 @@
 ;;; Code:
 
 (require 'ob)
+(require 'org-table)
 (require 'cl-lib)
 (require 'clutch)
 (require 'clutch-backend)
@@ -301,52 +302,85 @@ while a statement runs.")
 (defvar ob-clutch--job-counter 0
   "Number of jobs created, which numbers the next one.")
 
-(defun ob-clutch--keep-results-p (job)
-  "Return non-nil for JOB with `:results append' or `:results prepend'."
-  (let ((params (ob-clutch--job-result-params job)))
-    (or (member "append" params) (member "prepend" params))))
+(defun ob-clutch--results-end (end)
+  "Extend END past adjacent tables, write counts and error messages.
+Babel recognizes only the first element of a result."
+  (save-excursion
+    (goto-char end)
+    (while (looking-at-p (rx (* blank)
+                             (or "|" ":results:" "#+begin_example"
+                                 (seq (? ": ") (or "Affected rows: " "Error: ")))))
+      ;; Raw output is plain text, so Babel may return point itself.
+      (goto-char (max (line-beginning-position 2) (org-babel-result-end))))
+    (point)))
 
-(defun ob-clutch--with-placeholder (job fn)
-  "Call FN with the bounds of JOB's placeholder row, in its block's buffer.
-Do nothing when the buffer is gone or the result no longer is that row,
-alone unless `:results' appends or prepends: an edited result, or a newer
-run of the block, is left as it is.  An error from FN, as in a read-only
-buffer, is reported and does not stop the jobs behind this one."
+(defun ob-clutch--insert-kept-result (value indent params)
+  "Insert VALUE with INDENT and result PARAMS, preserving adjacent results."
+  (unless (bolp) (insert "\n"))
+  (let ((start (point)))
+    (if (stringp value)
+        (progn
+          (insert value "\n")
+          (save-restriction
+            (narrow-to-region start (point))
+            (unless (member "raw" params)
+              (org-babel-examplify-region start (point-max)))
+            (goto-char (point-max))
+            (unless (bolp) (insert "\n"))
+            (indent-rigidly start (point) indent))
+          (goto-char start)
+          (forward-line -1))
+      (insert (orgtbl-to-orgtbl value nil) "\n")
+      (goto-char start))
+    ;; Babel can align earlier rows to an unindented placeholder.
+    (when (org-at-table-p)
+      (goto-char (org-table-begin))
+      (indent-line-to indent)
+      (org-table-align))))
+
+(defun ob-clutch--job-show (job &optional value)
+  "Replace JOB's intact placeholder with VALUE, or mark it running.
+An edited row or one superseded by a newer run is left untouched.
+Errors displaying a result must not block the next job."
   (when-let* ((buffer (marker-buffer (ob-clutch--job-marker job))))
     (with-current-buffer buffer
       (save-excursion
         (goto-char (ob-clutch--job-marker job))
-        (when-let* ((start (org-babel-where-is-src-block-result))
-                    (body (progn (goto-char start) (forward-line) (point)))
-                    ;; An earlier text result can precede the placeholder table.
-                    (end (save-excursion
-                           (goto-char (org-babel-result-end))
-                           (if (looking-at-p "[ \t]*|")
-                               (org-babel-result-end)
-                             (point))))
-                    (row (format "| *\\(?:Queued\\|Running\\) %s\\(?: *|\\)+"
-                                 (regexp-quote (ob-clutch--job-id job))))
-                    ((or (ob-clutch--keep-results-p job)
-                         (string-match-p
-                          (concat "\\`" row "\\'")
-                          (string-trim
-                           (buffer-substring-no-properties body end)))))
-                    ((re-search-forward (concat "^[ \t]*\\(" row "\\)$") end t)))
-          (condition-case err
-              (funcall fn (match-beginning 1) (match-end 1))
-            (error (message "ob-clutch: cannot show the result of %s: %s"
-                            (ob-clutch--job-id job)
-                            (error-message-string err)))))))))
-
-(defun ob-clutch--job-show (job value)
-  "Show VALUE as the result of JOB's block, in place of its placeholder."
-  (ob-clutch--with-placeholder
-   job (lambda (beg end)
-         (delete-region (progn (goto-char beg) (line-beginning-position))
-                        (min (point-max) (1+ end)))
-         (goto-char (ob-clutch--job-marker job))
-         (org-babel-insert-result value (ob-clutch--job-result-params job)
-                                  (org-babel-get-src-block-info 'light)))))
+        (let* ((indent (current-indentation))
+               (params (ob-clutch--job-result-params job))
+               (appendp (member "append" params))
+               (keep (or appendp (member "prepend" params))))
+          (when-let* ((start (org-babel-where-is-src-block-result))
+                      (body (progn (goto-char start) (forward-line) (point)))
+                      (first (org-babel-result-end))
+                      (end (if keep (ob-clutch--results-end first) first))
+                      (row (format "[ \t]*| *\\(Queued\\|Running\\) %s\\(?: *|\\)+"
+                                   (regexp-quote (ob-clutch--job-id job))))
+                      (slot (if (member "drawer" params)
+                                (concat "[ \t]*:results:\n" row "\n[ \t]*:end:")
+                              row))
+                      ((re-search-forward (concat "^" slot "$") end t))
+                      (beg (match-beginning 0))
+                      (after (line-beginning-position 2))
+                      ((or keep (and (= beg body) (>= after end)))))
+            (condition-case err
+                (cond
+                 ((null value) (replace-match "Running" t t nil 1))
+                 (keep
+                  (goto-char (match-beginning 1))
+                  ;; Babel appends after just the first element.  Move
+                  ;; the intact placeholder with any enclosing drawer.
+                  (when (and appendp (> end first) (< after end))
+                    (transpose-regions beg after after end))
+                  (delete-region (line-beginning-position) (line-beginning-position 2))
+                  (ob-clutch--insert-kept-result value indent params))
+                 (t
+                  (goto-char (ob-clutch--job-marker job))
+                  (org-babel-insert-result value params
+                                           (org-babel-get-src-block-info 'light))))
+              (error (message "ob-clutch: cannot show the result of %s: %s"
+                              (ob-clutch--job-id job)
+                              (error-message-string err))))))))))
 
 (defun ob-clutch--job-start (job)
   "Start JOB's statement without blocking Emacs and return non-nil.
@@ -360,11 +394,7 @@ Return nil, starting nothing, when its backend cannot do that."
 A job that fails to start shows the error and the job after it starts."
   (when-let* ((next (cl-find conn ob-clutch--jobs :key #'ob-clutch--job-conn)))
     (setf (ob-clutch--job-state next) 'running)
-    (ob-clutch--with-placeholder
-     next (lambda (beg end)
-            (goto-char beg)
-            (delete-region beg end)
-            (insert (format "| Running %s |" (ob-clutch--job-id next)))))
+    (ob-clutch--job-show next)
     (condition-case err
         (ob-clutch--job-start next)
       (error (ob-clutch--job-finish next nil err)))))
@@ -376,11 +406,7 @@ A job that fails to start shows the error and the job after it starts."
       (ob-clutch--job-show
        job (if error
                (format "Error: %s" (error-message-string error))
-             ;; Keep write counts and placeholders in the same Org table.
-             (let ((value (ob-clutch--result-table result (ob-clutch--job-max-rows job))))
-               (if (and (stringp value) (ob-clutch--keep-results-p job))
-                   (list (list value))
-                 value))))
+             (ob-clutch--result-table result (ob-clutch--job-max-rows job))))
     (ob-clutch--start-next (ob-clutch--job-conn job))))
 
 (defun ob-clutch--run-async (conn sql max-rows params)

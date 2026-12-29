@@ -571,27 +571,36 @@ EXTRA is more header arguments."
           (should-not ob-clutch--jobs))))))
 
 (ert-deftest ob-clutch-test-async-append-replaces-only-the-placeholder ()
-  "Repeated writes and queries keep both results in the requested order."
+  "Keep repeated runs in order, including a queue after a text result."
   (dolist (mode '("append" "prepend"))
     (dolist (write '(nil t))
-      (let ((sql (if write "update orders set sent = 1 where sent = 0"
-                   "select id, name from customers limit 1"))
-            started)
-        (ob-clutch-test--with-async started
-          (ob-clutch-test--in-org
-              (ob-clutch-test--block sql nil (format ":results %s table" mode))
-            (dolist (n '(1 0))
-              (org-babel-execute-src-block)
-              (funcall (nth 2 (car started))
-                       (if write (make-clutch-db-result :affected-rows n)
-                         (make-clutch-db-result :columns '((:name "id") (:name "name"))
-                                                :rows (list (list n "Ann"))))
-                       nil))
-            (let* ((text (ob-clutch-test--results))
-                   (first (string-match (if write "Affected rows: 1" "| *1 *|") text))
-                   (second (string-match (if write "Affected rows: 0" "| *0 *|") text)))
-              (should-not (string-match-p "Running\\|Queued" text))
-              (should (if (equal mode "append") (< first second) (> first second))))))))))
+      (dolist (queued '(nil t))
+        (let ((sql (if write "update orders set sent = 1 where sent = 0"
+                     "select id, name from customers limit 1"))
+              started)
+          (ob-clutch-test--with-async started
+            (ob-clutch-test--in-org
+                (concat (ob-clutch-test--block sql nil (format ":results %s table" mode))
+                        (when queued "\n#+RESULTS:\n: Affected rows: 2\n"))
+              (when queued
+                (dotimes (_ 3) (org-babel-execute-src-block))
+                (funcall (nth 2 (car started)) nil '(error "Busy")))
+              (dolist (n '(1 0))
+                (unless queued (org-babel-execute-src-block))
+                (funcall (nth 2 (car started))
+                         (if write (make-clutch-db-result :affected-rows n)
+                           (make-clutch-db-result :columns '((:name "id") (:name "name"))
+                                                  :rows (list (list n "Ann"))))
+                         nil))
+              (let* ((text (ob-clutch-test--results))
+                     (order (if (equal mode "append") #'< #'>))
+                     (first (string-match (if write "Affected rows: 1" "| *1 *|") text))
+                     (last (string-match (if write "Affected rows: 0" "| *0 *|") text)))
+                (should-not (string-match-p "Running\\|Queued" text))
+                (should (funcall order first last))
+                (when queued
+                  (should (funcall order (string-match "Affected rows: 2" text)
+                                   (string-match "Error: Busy" text) first)))))))))))
 
 (ert-deftest ob-clutch-test-async-result-keeps-a-note-added-to-the-placeholder ()
   "A note added to the placeholder row while the statement runs survives."
