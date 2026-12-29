@@ -2,6 +2,12 @@
 
 Notable user-visible changes are recorded here.
 
+## Unreleased
+
+### Fixed
+
+- A synchronous block reports a busy connection while earlier asynchronous blocks on that connection are pending. This preserves write order on JDBC connections.
+
 ## 0.2.2 - 2026-12-02
 
 - Negative or fractional numeric headers such as `:max-rows` now report the invalid argument before executing the block.

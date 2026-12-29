@@ -379,29 +379,6 @@ A job that fails to start shows the error and the job after it starts."
              (ob-clutch--result-table result (ob-clutch--job-max-rows job))))
     (ob-clutch--start-next (ob-clutch--job-conn job))))
 
-(defun ob-clutch--run-async (conn sql max-rows params)
-  "Run SQL on CONN without blocking Emacs and return its placeholder result.
-The block gets the real result when the statement finishes.  A statement
-for a connection that an earlier block still uses waits for it, since the
-connection refuses other work meanwhile.  A backend that cannot run SQL
-without blocking returns the result at once.  MAX-ROWS limits the rows
-and PARAMS are the block's header arguments."
-  (let* ((waiting (cl-find conn ob-clutch--jobs :key #'ob-clutch--job-conn))
-         (job (ob-clutch--make-job
-               :state (if waiting 'queued 'running)
-               :conn conn :sql sql :max-rows max-rows
-               :marker (save-excursion
-                         (goto-char (org-babel-where-is-src-block-head))
-                         (point-marker))
-               :id (format "ob-clutch-%d" (cl-incf ob-clutch--job-counter))
-               :result-params (cdr (assq :result-params params)))))
-    (if (or waiting (ob-clutch--job-start job))
-        (progn
-          (setq ob-clutch--jobs (append ob-clutch--jobs (list job)))
-          (list (list (format "%s %s" (if waiting "Queued" "Running")
-                              (ob-clutch--job-id job)))))
-      (ob-clutch--result-table (clutch-db-query conn sql) max-rows))))
-
 (defun ob-clutch-cancel-block-at-point ()
   "Cancel the asynchronous run of the source block at point.
 A run that waits for the connection is dropped.  A running statement is
@@ -427,10 +404,22 @@ interrupted and its block shows the outcome when the server answers."
   (let* ((max-rows (ob-clutch--max-rows params))
          (conn (ob-clutch--connect params default-backend))
          (sql (ob-clutch--limited-sql
-               conn (org-babel-expand-body:generic body params) max-rows)))
-    (if (ob-clutch--parse-boolean (cdr (assq :async params)) :async)
-        (ob-clutch--run-async conn sql max-rows params)
-      (ob-clutch--result-table (clutch-db-query conn sql) max-rows))))
+               conn (org-babel-expand-body:generic body params) max-rows))
+         (waiting (cl-find conn ob-clutch--jobs :key #'ob-clutch--job-conn))
+         (job (when (ob-clutch--parse-boolean (cdr (assq :async params)) :async)
+                (ob-clutch--make-job
+                 :state (if waiting 'queued 'running)
+                 :conn conn :sql sql :max-rows max-rows
+                 :marker (copy-marker (org-babel-where-is-src-block-head))
+                 :id (format "ob-clutch-%d" (cl-incf ob-clutch--job-counter))
+                 :result-params (cdr (assq :result-params params))))))
+    (cond
+     ((and job (or waiting (ob-clutch--job-start job)))
+      (setq ob-clutch--jobs (append ob-clutch--jobs (list job)))
+      (list (list (format "%s %s" (if waiting "Queued" "Running")
+                          (ob-clutch--job-id job)))))
+     (waiting (user-error "Connection busy with an async block"))
+     (t (ob-clutch--result-table (clutch-db-query conn sql) max-rows)))))
 
 (defun org-babel-execute:clutch (body params)
   "Execute a generic clutch BODY with Babel PARAMS."
