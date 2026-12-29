@@ -411,7 +411,8 @@ onto `ob-clutch-test--interrupts'."
   `(let ((ob-clutch--jobs nil)
          (ob-clutch-test--interrupts nil))
      (ob-clutch-test--with-clutch
-         (:open (lambda (params)
+         (:live-p #'always
+          :open (lambda (params)
                   (intern (format "conn-%s" (plist-get params :port))))
           :query-async (lambda (conn sql callback)
                          (push (list conn sql callback) ,started)
@@ -477,15 +478,19 @@ EXTRA is more header arguments."
         (should-not ob-clutch--jobs)))))
 
 (ert-deftest ob-clutch-test-async-blocks-on-one-connection-run-in-order ()
-  "A second block waits for the first on the same connection."
+  "Async blocks queue and a synchronous block cannot jump the queue."
   (let (started)
     (ob-clutch-test--with-async started
       (ob-clutch-test--in-org (concat (ob-clutch-test--block "select 1")
                                       "\n"
-                                      (ob-clutch-test--block "select 2"))
+                                      (ob-clutch-test--block "select 2")
+                                      "\n#+begin_src mysql :host 127.0.0.1 :port 1 :user root"
+                                      " :max-rows nil\nselect 3\n#+end_src\n")
         (org-babel-execute-src-block)
         (ob-clutch-test--goto-block 2)
         (org-babel-execute-src-block)
+        (ob-clutch-test--goto-block 3)
+        (should-error (org-babel-execute-src-block) :type 'user-error)
         (should (equal (mapcar #'cadr started) '("select 1")))
         (should (string-match-p "Queued" (buffer-string)))
         (funcall (nth 2 (car started)) (ob-clutch-test--ok '((1))) nil)
@@ -494,7 +499,12 @@ EXTRA is more header arguments."
         (should (string-match-p "Running" (buffer-string)))
         (funcall (nth 2 (car started)) (ob-clutch-test--ok '((2))) nil)
         (should-not ob-clutch--jobs)
-        (should-not (string-match-p "Queued\\|Running" (buffer-string)))))))
+        (should-not (string-match-p "Queued\\|Running" (buffer-string)))
+        (ob-clutch-test--goto-block 3)
+        (cl-letf (((symbol-function 'clutch-db-query)
+                   (lambda (_conn _sql) (ob-clutch-test--ok '((3))))))
+          (org-babel-execute-src-block)
+          (should (string-suffix-p "| id |\n|----|\n|  3 |" (string-trim-right (buffer-string)))))))))
 
 (ert-deftest ob-clutch-test-async-blocks-on-two-connections-run-together ()
   "Blocks on different connections do not wait for each other."
@@ -703,18 +713,6 @@ For example, a read-only buffer reports the failure without stalling."
   (let ((ob-clutch--jobs nil))
     (ob-clutch-test--in-org (ob-clutch-test--block "select 1")
       (should-error (ob-clutch-cancel-block-at-point) :type 'user-error))))
-
-(ert-deftest ob-clutch-test-block-without-async-still-blocks ()
-  "Without `:async yes' the block runs through `clutch-db-query'."
-  (let (started)
-    (ob-clutch-test--with-async started
-      (cl-letf (((symbol-function 'clutch-db-query)
-                 (lambda (_conn _sql) (ob-clutch-test--ok '((5))))))
-        (ob-clutch-test--in-org
-            "#+begin_src mysql :host 127.0.0.1 :user root :max-rows nil\nselect 5\n#+end_src\n"
-          (org-babel-execute-src-block)
-          (should-not started)
-          (should (equal (ob-clutch-test--results) "| id |\n|----|\n|  5 |")))))))
 
 (ert-deftest ob-clutch-test-inline-jdbc-driver-class-reaches-connect ()
   "Babel's public executor passes the explicit JDBC driver to Clutch."

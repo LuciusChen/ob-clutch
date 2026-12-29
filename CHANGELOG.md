@@ -4,6 +4,9 @@ Notable user-visible changes are recorded here.
 
 ## Unreleased
 
+### Fixed
+
+- A synchronous block reports a busy connection while earlier asynchronous blocks on that connection are pending. This preserves write order on JDBC connections.
 - With `:results append` or `prepend`, asynchronous blocks keep query results, affected-row counts and errors in order without leaving stale placeholders.
 
 ## 0.2.2 - 2026-12-02
